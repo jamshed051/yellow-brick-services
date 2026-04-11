@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
-import { supabaseAdmin } from '@/lib/supabase';
+import { initializePool, query } from '@/lib/mysql';
 
 export async function GET(request: NextRequest) {
   try {
@@ -13,79 +13,62 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    if (!supabaseAdmin) {
-      return NextResponse.json(
-        { error: 'Admin client not configured' },
-        { status: 500 }
-      );
-    }
+    // Initialize MySQL pool
+    await initializePool();
 
-    // Fetch vendor statistics
-    const vendorsQuery = await supabaseAdmin
-      .from('vendor_applications')
-      .select('status', { count: 'exact' });
+    // Fetch vendor counts by status
+    const vendorCountsResult = await query<{ status: string; count: number }[]>(
+      'SELECT status, COUNT(*) as count FROM vendor_applications GROUP BY status'
+    );
 
-    // Fetch quote statistics
-    const quotesQuery = await supabaseAdmin
-      .from('quote_requests')
-      .select('status', { count: 'exact' });
+    // Fetch quote counts by status
+    const quoteCountsResult = await query<{ status: string; count: number }[]>(
+      'SELECT status, COUNT(*) as count FROM quote_requests GROUP BY status'
+    );
 
-    if (vendorsQuery.error || quotesQuery.error) {
-      console.error('Database error:', vendorsQuery.error || quotesQuery.error);
-      return NextResponse.json(
-        { error: 'Failed to fetch statistics' },
-        { status: 500 }
-      );
-    }
+    // Aggregate vendor counts
+    const vendorsByStatus = {
+      pending: 0,
+      approved: 0,
+      rejected: 0,
+      under_review: 0
+    };
 
-    // Count vendors by status
-    const vendorsByStatus = await supabaseAdmin
-      .from('vendor_applications')
-      .select('status')
-      .then(({ data }) => {
-        const counts = {
-          pending: 0,
-          approved: 0,
-          rejected: 0,
-          under_review: 0
-        };
-        data?.forEach((item: any) => {
-          if (item.status in counts) {
-            counts[item.status as keyof typeof counts]++;
-          }
-        });
-        return counts;
-      });
+    vendorCountsResult.forEach((item: any) => {
+      if (item.status in vendorsByStatus) {
+        vendorsByStatus[item.status as keyof typeof vendorsByStatus] = item.count;
+      }
+    });
 
-    // Count quotes by status
-    const quotesByStatus = await supabaseAdmin
-      .from('quote_requests')
-      .select('status')
-      .then(({ data }) => {
-        const counts = {
-          pending: 0,
-          in_progress: 0,
-          completed: 0,
-          quoted: 0
-        };
-        data?.forEach((item: any) => {
-          if (item.status in counts) {
-            counts[item.status as keyof typeof counts]++;
-          }
-        });
-        return counts;
-      });
+    // Aggregate quote counts
+    const quotesByStatus = {
+      new: 0,
+      pending: 0,
+      in_progress: 0,
+      completed: 0,
+      quoted: 0
+    };
+
+    quoteCountsResult.forEach((item: any) => {
+      if (item.status in quotesByStatus) {
+        quotesByStatus[item.status as keyof typeof quotesByStatus] = item.count;
+      }
+    });
+
+    const totalVendors = Object.values(vendorsByStatus).reduce((a, b) => a + b, 0);
+    const totalQuotes = Object.values(quotesByStatus).reduce((a, b) => a + b, 0);
 
     const stats = {
       vendors: {
-        total: vendorsQuery.count || 0,
+        total: totalVendors,
         pending: vendorsByStatus.pending,
         approved: vendorsByStatus.approved,
         rejected: vendorsByStatus.rejected,
         under_review: vendorsByStatus.under_review
       },
       quotes: {
-        total: quotesQuery.count || 0,
+        total: totalQuotes,
+        new: quotesByStatus.new,
         pending: quotesByStatus.pending,
         in_progress: quotesByStatus.in_progress,
         completed: quotesByStatus.completed,

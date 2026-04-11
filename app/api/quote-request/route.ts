@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { supabaseClient } from '@/lib/supabase';
-import { quoteRequestSchema } from '@/lib/validation';
+import { initializePool, execute } from '@/lib/mysql';
+import { generateUUID, buildInsertQuery } from '@/lib/db-utils';
+import { quoteRequestSchema } from '@/lib/validations';
 import { sendQuoteConfirmationEmail, sendQuoteNotificationToAdmin } from '@/lib/email';
 
 export async function POST(request: NextRequest) {
@@ -26,40 +27,36 @@ export async function POST(request: NextRequest) {
       request.headers.get('x-real-ip') ||
       'unknown';
 
-    if (!supabaseClient) {
-      return NextResponse.json(
-        { error: 'Database client not configured' },
-        { status: 500 }
-      );
-    }
+    // Initialize MySQL pool
+    await initializePool();
 
-    // Insert into Supabase
-    const { data: insertedData, error: insertError } = await supabaseClient
-      .from('quote_requests')
-      .insert([
-        {
-          company_name: data.company_name,
-          contact_name: data.contact_name,
-          phone: data.phone,
-          email: data.email,
-          service_type: data.service_type,
-          work_order_location: data.work_order_location,
-          message: data.message,
-          ip_region: ip
-        }
-      ])
-      .select('id')
-      .single();
+    // Generate UUID for the request
+    const requestId = generateUUID();
 
-    if (insertError) {
-      console.error('Database insert error:', insertError);
+    // Build and execute INSERT query
+    const insertData = {
+      id: requestId,
+      company_name: data.company_name,
+      contact_name: data.contact_name,
+      phone: data.phone,
+      email: data.email,
+      service_type: data.service_type,
+      work_order_location: data.work_order_location,
+      message: data.message || null,
+      ip_region: ip
+    };
+
+    const { sql, values } = buildInsertQuery('quote_requests', insertData);
+    
+    try {
+      await execute(sql, values);
+    } catch (dbError) {
+      console.error('Database insert error:', dbError);
       return NextResponse.json(
         { error: 'Failed to save quote request' },
         { status: 500 }
       );
     }
-
-    const requestId = insertedData.id;
 
     // Send confirmation emails
     try {

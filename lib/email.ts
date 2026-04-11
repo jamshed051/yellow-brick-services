@@ -121,3 +121,6 @@ export async function sendQuoteNotificationToAdmin(data: QuoteRequestEmailData) 
     throw error;
   }
 }
+
+export const sendVendorNotification = sendVendorNotificationToAdmin;
+export const sendVendorConfirmation = sendVendorConfirmationEmail;

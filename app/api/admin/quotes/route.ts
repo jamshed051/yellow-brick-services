@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
-import { supabaseAdmin } from '@/lib/supabase';
+import { initializePool, query, getOne, execute } from '@/lib/mysql';
+import { buildUpdateQuery, formatDateTime, FilterCondition } from '@/lib/db-utils';
+import type { RowDataPacket } from 'mysql2/promise';
+
+interface QuoteRow extends RowDataPacket {
+  [key: string]: any;
+}
 
 export async function GET(request: NextRequest) {
   try {
@@ -13,12 +19,8 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    if (!supabaseAdmin) {
-      return NextResponse.json(
-        { error: 'Admin client not configured' },
-        { status: 500 }
-      );
-    }
+    // Initialize MySQL pool
+    await initializePool();
 
     // Get query parameters
     const url = new URL(request.url);
@@ -27,38 +29,43 @@ export async function GET(request: NextRequest) {
     const limit = parseInt(url.searchParams.get('limit') || '50');
     const offset = parseInt(url.searchParams.get('offset') || '0');
 
-    let query = supabaseAdmin
-      .from('quote_requests')
-      .select('*', { count: 'exact' });
+    // Build WHERE clause with search
+    let whereSql = '';
+    let whereValues: any[] = [];
 
-    // Filter by status
-    if (status) {
-      query = query.eq('status', status);
+    if (status || search) {
+      const parts: string[] = [];
+      const values: any[] = [];
+
+      // Add status filter
+      if (status) {
+        parts.push('status = ?');
+        values.push(status);
+      }
+
+      // Add search filter
+      if (search) {
+        parts.push(`(company_name LIKE ? OR contact_name LIKE ?)`);
+        values.push(`%${search}%`, `%${search}%`);
+      }
+
+      whereSql = ` WHERE ${parts.join(' AND ')}`;
+      whereValues = values;
     }
 
-    // Filter by search (company or contact name)
-    if (search) {
-      query = query.or(`company_name.ilike.%${search}%,contact_name.ilike.%${search}%`);
-    }
+    // Build count query
+    const countSql = `SELECT COUNT(*) as count FROM quote_requests${whereSql}`;
+    const countResult = await query<{ count: number }[]>(countSql, whereValues);
+    const total = countResult[0]?.count || 0;
 
-    // Apply pagination
-    query = query
-      .order('created_at', { ascending: false })
-      .range(offset, offset + limit - 1);
-
-    const { data, count, error } = await query;
-
-    if (error) {
-      console.error('Database error:', error);
-      return NextResponse.json(
-        { error: 'Failed to fetch quotes' },
-        { status: 500 }
-      );
-    }
+    // Build data query with pagination
+    const dataSql = `SELECT * FROM quote_requests${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+    const dataValues = [...whereValues, limit, offset];
+    const data = await query<QuoteRow[]>(dataSql, dataValues);
 
     return NextResponse.json({
       data,
-      total: count,
+      total,
       limit,
       offset
     });
@@ -82,12 +89,8 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    if (!supabaseAdmin) {
-      return NextResponse.json(
-        { error: 'Admin client not configured' },
-        { status: 500 }
-      );
-    }
+    // Initialize MySQL pool
+    await initializePool();
 
     const body = await request.json();
     const { id, status, internal_notes } = body;
@@ -99,30 +102,40 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    // Update quote request
-    const { data, error } = await supabaseAdmin
-      .from('quote_requests')
-      .update({
-        status,
-        internal_notes,
-        assigned_to: session.user.id,
-        responded_at: new Date().toISOString()
-      })
-      .eq('id', id)
-      .select()
-      .single();
+    const updateData = {
+      status,
+      internal_notes,
+      assigned_to: session.id,
+      responded_at: formatDateTime()
+    };
 
-    if (error) {
-      console.error('Database error:', error);
+    const whereConditions: FilterCondition[] = [
+      { field: 'id', operator: '=', value: id }
+    ];
+
+    const { sql, values } = buildUpdateQuery(
+      'quote_requests',
+      updateData,
+      whereConditions
+    );
+
+    try {
+      await execute(sql, values);
+    } catch (dbError) {
+      console.error('Database error:', dbError);
       return NextResponse.json(
         { error: 'Failed to update quote' },
         { status: 500 }
       );
     }
 
+    // Fetch updated record
+    const selectSql = 'SELECT * FROM quote_requests WHERE id = ?';
+    const updatedRecord = await getOne<QuoteRow>(selectSql, [id]);
+
     return NextResponse.json({
       success: true,
-      data
+      data: updatedRecord
     });
   } catch (error) {
     console.error('API error:', error);
